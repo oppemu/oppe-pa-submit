@@ -1,0 +1,216 @@
+/* PA reports use curated roster and topics through the existing Apps Script relay; names are self-reported. */
+(() => {
+  'use strict';
+  const $=id=>document.getElementById(id), form=$('pa-work-form'), gate=$('pa-work-fields');
+  const status=$('pa-work-status'), staff=$('pa-work-identity'), assignment=$('pa-work-assignment'),
+    date=$('pa-work-date'), note=$('pa-work-description'), photos=$('pa-work-photos'), peerList=$('pa-work-peer-list'), peerBox=$('pa-work-collaborators');
+  if(!form||!gate||!status||!staff||!assignment||!date||!note||!photos||!peerList||!peerBox)return;
+  const send=$('pa-work-send')||form.querySelector('button[type="submit"]');
+  if(!send)return;
+  let feedback=$('pa-work-send-status');
+  // A phone may still have the previous HTML during a static rollout or in an open tab.
+  if(!feedback){
+    const actions=document.createElement('div');actions.id='pa-work-actions';
+    feedback=document.createElement('p');feedback.id='pa-work-send-status';
+    feedback.setAttribute('role','status');feedback.setAttribute('aria-live','polite');feedback.setAttribute('aria-atomic','true');
+    send.id='pa-work-send';send.setAttribute('aria-describedby',feedback.id);
+    actions.append(feedback,send);form.append(actions);
+  }
+  form.noValidate=true;
+  // iPhone Photos may supply HEIC even for a camera photo. Decode it locally if supported.
+  photos.accept='image/jpeg,image/png,image/heic,image/heif,.heic,.heif';
+  send.disabled=false;
+  function message(text,state='info'){
+    feedback.dataset.state=state;
+    feedback.textContent=text;
+  }
+  function connection(text){
+    status.textContent=text;
+    message(text);
+  }
+  const cryptoApi=window.crypto;
+  function nextRequestId(){
+    if(typeof cryptoApi.randomUUID==='function')return cryptoApi.randomUUID();
+    // Older mobile browsers can still generate a secure RFC 4122 v4 identifier.
+    const a=cryptoApi.getRandomValues(new Uint8Array(16));
+    a[6]=(a[6]&15)|64;a[8]=(a[8]&63)|128;
+    const hex=Array.from(a,b=>b.toString(16).padStart(2,'0')).join('');
+    return [hex.slice(0,8),hex.slice(8,12),hex.slice(12,16),hex.slice(16,20),hex.slice(20)].join('-');
+  }
+  const dateFormatter=new Intl.DateTimeFormat('en-CA',{timeZone:'Asia/Bangkok',year:'numeric',month:'2-digit',day:'2-digit'});
+  function resetWorkDate(){
+    const parts=Object.fromEntries(dateFormatter.formatToParts(new Date()).map(({type,value})=>[type,value]));
+    date.value=parts.year+'-'+parts.month+'-'+parts.day;
+  }
+  function resetDraft(){form.reset();resetWorkDate();}
+  resetWorkDate();
+  form.addEventListener('submit',event=>event.preventDefault());
+  const onRoute=()=>location.hash==='#pa-work-report' && (window.HubPaWorkRouteActive?.() ?? true);
+  const getReporter=()=>{
+    try{
+      const value=window.HubSelectedProfile?.get?.()?.name;
+      return typeof value==='string'?value.normalize('NFC').trim().replace(/\s+/gu,' ').slice(0,160):'';
+    }catch(_){return '';}
+  };
+  function showReporter(verified){
+    const value=verified||getReporter();
+    staff.hidden=!value;
+    staff.textContent=value?'ผู้รายงาน: '+value:'';
+  }
+  const refreshReporter=()=>showReporter();
+  if(window.HubConfig?.paReportEnabled!==true||!window.isSecureContext||typeof cryptoApi?.getRandomValues!=='function'||!window.UnifiedApi?.request){
+    const reason=window.HubConfig?.paReportEnabled!==true
+      ?'ระบบยังไม่ได้เปิดรับรายงานการปฏิบัติงาน'
+      :'เปิดแอปผ่านลิงก์ HTTPS ใน Safari หรือ Chrome แล้วลองอีกครั้ง';
+    connection(reason);
+    form.addEventListener('submit',()=>message(reason,'error'));
+    window.addEventListener('hashchange',refreshReporter);
+    window.addEventListener('mu:profile-changed',refreshReporter);
+    refreshReporter();
+    return;
+  }
+  const key=/^[A-Za-z0-9_-]{1,64}$/;
+  let choices=new Map(),peers=new Map(),employeeKey='',endpoint='',generation=0,pending=false,requestId='',prepared=null;
+  const forget=()=>{requestId='';prepared=null;};
+  function reset(){
+    generation++;pending=false;send.disabled=false;forget();employeeKey='';endpoint='';choices.clear();peers.clear();peerList.replaceChildren();peerBox.hidden=false;
+    const hint=document.createElement('p');hint.className='pa-work-peer-hint';
+    hint.textContent='ยังไม่มีรายชื่อผู้ร่วมงานที่เลือกได้ในตอนนี้';peerList.append(hint);
+    gate.disabled=true;showReporter();resetDraft();
+    assignment.replaceChildren(new Option('เลือกงาน',''));
+  }
+  const normalize=value=>String(value).normalize('NFC').trim().toLocaleLowerCase('th')
+    .replace(/^[0-9๐-๙]+(?:\.[0-9๐-๙]+)+\.?\s+/u,'').replace(/\s+/gu,' ');
+  const isAssignedWork=label=>normalize(label).replace(/^[0-9๐-๙]+\.\s+/u,'')
+    .replace(/\s*\([0-9๐-๙]+(?:\.[0-9๐-๙]+)?%?\)\s*$/u,'').trim()==='งานที่ได้รับมอบหมาย';
+  function automaticPeerTopic(authorLabel,assignments){
+    const normalized=authorLabel&&normalize(authorLabel);
+    if(!normalized)return '';
+    const matching=assignments.filter(x=>normalize(x.label)===normalized);
+    if(matching.length)return matching.length===1?matching[0].key:'';
+    const fallback=assignments.filter(x=>isAssignedWork(x.label));
+    return fallback.length===1?fallback[0].key:'';
+  }
+  function verifiedTopics(list){
+    if(!Array.isArray(list)||list.length>100)return false;
+    const seen=new Set();
+    return list.every(x=>{
+      if(typeof x?.key!=='string'||!key.test(x.key)||seen.has(x.key)||typeof x.label!=='string'||!x.label.trim()||x.label.length>180)return false;
+      seen.add(x.key);return true;
+    });
+  }
+  function employeeTitle(data){
+    if(data?.ok!==true||data.version!==1||typeof data.staff?.key!=='string'||!key.test(data.staff.key)||typeof data?.staff?.displayName!=='string'||!data.staff.displayName.trim()||
+       data.staff.displayName.length>160||
+       !verifiedTopics(data.assignments)||!Array.isArray(data.peers)||data.peers.length>=150)return false;
+    const seen=new Set();
+    return data.peers.every(x=>{
+      if(typeof x?.key!=='string'||!key.test(x.key)||seen.has(x.key)||data.staff.key===x.key||
+        typeof x.name!=='string'||!x.name.trim()||x.name.length>160||!verifiedTopics(x.assignments)||!x.assignments.length)return false;
+      seen.add(x.key);return true;
+    });
+  }
+  function updatePeerTopics(peer,allowAuto){
+    if(!peer.check.checked){peer.topic.hidden=true;peer.topic.disabled=true;peer.topic.required=false;peer.topic.value='';return;}
+    peer.topic.hidden=false;peer.topic.disabled=false;peer.topic.required=true;
+    if(allowAuto){
+      peer.topic.value=automaticPeerTopic(choices.get(assignment.value),peer.assignments);
+    }
+  }
+  function addPeer(data){
+    const row=document.createElement('div');row.className='pa-work-peer';
+    const label=document.createElement('label'),check=document.createElement('input'),name=document.createElement('span');
+    check.type='checkbox';name.textContent=data.name;label.append(check,name);
+    const topic=document.createElement('select');topic.setAttribute('aria-label','หัวข้อ PA ของ '+data.name);
+    topic.add(new Option('เลือกหัวข้อ PA ของผู้ร่วมงาน',''));
+    for(const x of data.assignments)topic.add(new Option(x.label,x.key));
+    const peer={...data,check,topic};
+    check.addEventListener('change',()=>updatePeerTopics(peer,true));
+    updatePeerTopics(peer,true);row.append(label,topic);peerList.append(row);peers.set(data.key,peer);
+  }
+  assignment.addEventListener('change',()=>{for(const peer of peers.values())updatePeerTopics(peer,true);});
+  let activeReporter='';
+  async function enter(event){
+    const selectedName=getReporter();
+    if(event?.type==='mu:profile-changed'&&onRoute()&&activeReporter===selectedName&&(!gate.disabled||pending))return;
+    activeReporter=onRoute()?selectedName:'';
+    reset();
+    if(!onRoute())return;
+    if(!selectedName){connection('กรุณาเลือกชื่อผู้รายงานในแอปก่อนส่ง');return;}
+    const turn=generation;connection('กำลังอ่านหัวข้อ PA ตามชื่อที่เลือกในแอป…');
+    try{
+      const selectedEndpoint=window.UnifiedApi.endpoint();
+      const data=await window.UnifiedApi.request({action:'paWorkReportOptions',selectedName},selectedEndpoint);
+      if(turn!==generation||!onRoute()||getReporter()!==selectedName)return;
+      if(!employeeTitle(data)||data.staff.displayName.normalize('NFC').trim().replace(/\s+/gu,' ')!==selectedName)throw Error('roster');
+      if(!data.assignments.length){connection('ยังไม่มีหัวข้อ PA ที่ใช้บันทึกได้สำหรับชื่อนี้');return;}
+      employeeKey=data.staff.key;endpoint=selectedEndpoint;showReporter(data.staff.displayName);
+      for(const x of data.assignments){choices.set(x.key,x.label);assignment.add(new Option(x.label,x.key));}
+      if(data.peers.length){peerList.replaceChildren();for(const p of data.peers)addPeer(p);}
+      else if(peerList.firstElementChild)peerList.firstElementChild.textContent='ไม่มีรายชื่อผู้ร่วมงานให้เลือก ส่งรายงานของตัวเองได้ตามปกติ';
+      gate.disabled=false;status.textContent='';message('');
+     }catch(error){
+      if(turn!==generation||!onRoute())return;
+      connection(error?.code==='PA_WORK_UNAVAILABLE'
+        ?'ปลายทาง Apps Script ยังไม่ได้เปิดระบบรายงาน PA หรือยังไม่มีข้อมูลรายชื่อที่พร้อมใช้'
+        :error?.code==='CONNECT_TIMEOUT'
+          ?'ยังติดต่อ Apps Script ไม่สำเร็จ กรุณาตรวจลิงก์ที่ดีพลอยและรีเฟรชหน้า'
+          :'ยังเปิดรายการหัวข้อ PA สำหรับชื่อนี้ไม่ได้ จึงยังส่งรายงานไม่ได้');
+    }
+  }
+  const MAX_INPUT=25000000, MAX_PHOTOS=1;
+  async function encodePhotos(files){
+    const out=[];
+    for(const file of files){
+      const photo=await window.HubFormPhoto.read(file,{types:['image/jpeg','image/png','image/heic'],maxInput:MAX_INPUT});
+      out.push({mimeType:photo.mimeType,data:photo.base64});
+    }
+    return out;
+  }
+  function photoError(error){
+    if(error?.photoCode==='heic')return 'เครื่องนี้อ่านรูป HEIC ไม่ได้ กรุณาเลือก JPEG/PNG หรือเปลี่ยนกล้องเป็น “เข้ากันได้มากที่สุด” แล้วถ่ายใหม่';
+    if(error?.photoCode==='type')return 'ไฟล์นี้ไม่ใช่รูป JPG, PNG หรือ HEIC ที่รองรับ กรุณาเลือกภาพใหม่';
+    if(error?.photoCode==='dimensions')return 'รูปนี้มีความละเอียดสูงเกินไป กรุณาแนบภาพที่เล็กลง';
+    return 'ยังไม่ได้ส่งรายงาน เพราะอ่านรูปไม่ได้ กรุณาแนบรูปใหม่แล้วลองอีกครั้ง';
+  }
+  form.addEventListener('input',forget);
+  form.addEventListener('change',forget);
+  form.addEventListener('submit',async()=>{
+    if(!onRoute()||pending)return;
+    if(gate.disabled||!employeeKey||!endpoint){message(status.textContent||'ยังส่งรายงานไม่ได้ กรุณาเลือกชื่อผู้รายงานก่อน','error');return;}
+    if(!choices.has(assignment.value)){message('กรุณาเลือกงานตามที่ได้รับมอบหมายก่อนส่ง','error');return;}
+    const day=date.value,description=note.value.trim(), files=Array.from(photos.files||[]);
+    const actual=new Date(day+'T00:00:00Z');
+    if(!/^20\d{2}-\d{2}-\d{2}$/.test(day)||!Number.isFinite(actual.getTime())||actual.toISOString().slice(0,10)!==day||description.length>1500){message('ตรวจวันที่และความยาวรายละเอียดงาน','error');return;}
+    if(files.length>MAX_PHOTOS){message('แนบรูปประกอบได้ไม่เกิน 1 รูป','error');return;}
+    if(files.some(f=>f.size<1||f.size>MAX_INPUT)){message('แนบรูปขนาดไม่เกิน 25 MB ต่อรูป หรือลองเลือกภาพที่เล็กลง','error');return;}
+    const collaborators=[...peers.values()].filter(p=>p.check.checked).map(p=>({employeeKey:p.key,assignmentKey:p.topic.value}));
+    if(collaborators.some(p=>!peers.get(p.employeeKey).assignments.some(a=>a.key===p.assignmentKey))){message('เลือกหัวข้อ PA ให้ผู้ร่วมงานแต่ละคน','error');return;}
+    requestId ||= nextRequestId();
+    const turn=generation, selectedName=getReporter(), authorAssignmentKey=assignment.value, activeEmployee=employeeKey,
+      selectedEndpoint=endpoint, clientRequestId=requestId;
+    pending=true;send.disabled=true;gate.disabled=true;message(files.length?'กำลังเตรียมรูป… กรุณาเปิดหน้านี้ไว้':'กำลังส่งรายงาน… กรุณาเปิดหน้านี้ไว้');
+    let attempted=false;
+    try{
+      const attached=prepared?.id===clientRequestId?prepared.photos:await encodePhotos(files);
+      if(turn!==generation||!onRoute()||getReporter()!==selectedName)return;
+      prepared={id:clientRequestId,photos:attached};
+      attempted=true;message('กำลังส่งรายงาน… กรุณาเปิดหน้านี้ไว้');
+      const ack=await window.UnifiedApi.request({action:'paWorkReportSubmit',employeeKey:activeEmployee,workDate:day,authorAssignmentKey,
+        description,photos:attached,collaborators,clientRequestId},selectedEndpoint);
+      if(turn!==generation)return;
+      if(ack?.ok!==true||ack.requestId!==clientRequestId||typeof ack.reportId!=='string'||!/^pa_[a-f0-9]{64}$/.test(ack.reportId)||typeof ack.duplicate!=='boolean')throw Error('receipt');
+      resetDraft();for(const peer of peers.values())updatePeerTopics(peer,false);forget();message('บันทึกรายงานแล้ว','success');
+    }catch(error){
+      if(turn===generation)message(attempted
+        ?'ยังยืนยันผลการส่งไม่ได้ ลองกดส่งอีกครั้งโดยไม่แก้ข้อมูล ระบบจะใช้รหัสเดิมเพื่อไม่บันทึกซ้ำ'
+        :photoError(error),'error');
+    }
+    finally{if(turn===generation){pending=false;send.disabled=false;gate.disabled=false;}}
+  });
+  window.addEventListener('hashchange',enter);
+  window.addEventListener('mu:pa-host-route',enter);
+  window.addEventListener('mu:pa-host-reset',reset);
+  window.addEventListener('mu:profile-changed',enter);
+  if(onRoute())enter();
+})();
