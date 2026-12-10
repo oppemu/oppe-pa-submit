@@ -55,7 +55,7 @@
   function showReporter(verified){
     const value=verified||getReporter();
     staff.hidden=!value;
-    staff.textContent=value?'ผู้รายงาน: '+value:'';
+    const field=$('pa-work-reporter'); if(field)field.value=value; else staff.textContent=value?'ผู้รายงาน: '+value:'';
   }
   const refreshReporter=()=>showReporter();
   if(window.HubConfig?.paReportEnabled!==true||!window.isSecureContext||typeof cryptoApi?.getRandomValues!=='function'||!window.UnifiedApi?.request){
@@ -137,13 +137,13 @@
     reset();
     if(!onRoute())return;
     if(!selectedName){connection('กรุณาเลือกชื่อผู้รายงานในแอปก่อนส่ง');return;}
-    const turn=generation;connection('กำลังอ่านหัวข้อ PA ตามชื่อที่เลือกในแอป…');
+    const turn=generation;connection('กำลังอ่านหัวข้อ PA ของผู้รายงาน…');
     try{
       const selectedEndpoint=window.UnifiedApi.endpoint();
       const data=await window.UnifiedApi.request({action:'paWorkReportOptions',selectedName},selectedEndpoint);
       if(turn!==generation||!onRoute()||getReporter()!==selectedName)return;
       if(!employeeTitle(data)||data.staff.displayName.normalize('NFC').trim().replace(/\s+/gu,' ')!==selectedName)throw Error('roster');
-      if(!data.assignments.length){connection('ยังไม่มีหัวข้อ PA ที่ใช้บันทึกได้สำหรับชื่อนี้');return;}
+      if(!data.assignments.length){connection('บัญชีนี้ยังไม่มีหัวข้อ PA');return;}
       employeeKey=data.staff.key;endpoint=selectedEndpoint;showReporter(data.staff.displayName);
       for(const x of data.assignments){choices.set(x.key,x.label);assignment.add(new Option(x.label,x.key));}
       if(data.peers.length){peerList.replaceChildren();for(const p of data.peers)addPeer(p);}
@@ -151,7 +151,7 @@
       gate.disabled=false;status.textContent='';message('');
      }catch(error){
       if(turn!==generation||!onRoute())return;
-      connection(error?.code==='PA_WORK_UNAVAILABLE'
+      connection(error?.code==='PA_WORK_ROSTER_MISMATCH' ? 'ยังไม่พบหัวข้อ PA สำหรับบัญชีนี้' : error?.code==='PA_WORK_UNAVAILABLE'
         ?'ปลายทาง Apps Script ยังไม่ได้เปิดระบบรายงาน PA หรือยังไม่มีข้อมูลรายชื่อที่พร้อมใช้'
         :error?.code==='CONNECT_TIMEOUT'
           ?'ยังติดต่อ Apps Script ไม่สำเร็จ กรุณาตรวจลิงก์ที่ดีพลอยและรีเฟรชหน้า'
